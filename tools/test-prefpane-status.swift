@@ -6,6 +6,12 @@ import Foundation
         assert(DMICPlatform.profile(device: 0x51ca, subsystemVendor: 0x17aa, subsystemID: 0x50d2) == nil)
         assert(DMICPlatform.profile(device: 0x51ca, subsystemVendor: nil, subsystemID: nil) == nil)
         assert(DMICPlatform.profile(device: 0x06c8, subsystemVendor: 0x17aa, subsystemID: 0x50d1) == nil)
+        // 7a50 (Raptor Lake-S, IPC3) installs like Comet Lake; 51ca (IPC4) stays managed by the RPL tools
+        for (id, ok) in [(UInt16(0x06c8), true), (0x7a50, true), (0x51ca, false)] {
+            let p = DMICPlatform(device: id, pciClass: 0x0401, name: "", verdict: id == 0x51ca ? .notYet : .supported, profile: nil)
+            assert(DMICPlatform.setupActions(platform: p, session: false, rplFiles: false, installed: false, busy: false).install == ok)
+        }
+        assert(DMICFirmware.images[0x7a50]?.file == "sof-rpl-s.ri" && DMICFirmware.images[0x06c8]?.file == "sof-cnl.ri")
         func actions(_ device: UInt16?, _ verdict: DMICPlatform.Verdict,
                      session: Bool = false, markers: Bool = false, busy: Bool = false,
                      installed: Bool = true) -> (Bool, Bool) {

@@ -31,7 +31,7 @@ RPLFLAGS := -DOHMYDSP_RPL_EXPERIMENTAL
 RPLMATCH := 0x51ca8086
 else
 RPLFLAGS :=
-RPLMATCH := 0x06c88086
+RPLMATCH := 0x06c88086 0x7a508086
 endif
 ifeq ($(and $(filter 1,$(RPL)),$(filter 1,$(LIVE))),1)
 RPLFLAGS += -DOHMYDSP_RPL_LIVE
@@ -134,7 +134,7 @@ HDRS := src/OhMyDSP.hpp $(CHDRS) src/DSPDevice.hpp src/Config.hpp
 $(OUT): $(SRCS) $(HDRS) Info.plist Makefile
 	rm -rf $(OUT)
 	mkdir -p $(OUT)/Contents/MacOS
-	grep -Ev '$(DROP)' Info.plist | sed $(PLIST_ID_SED) -e 's/0x06c88086/$(RPLMATCH)/' > $(OUT)/Contents/Info.plist
+	grep -Ev '$(DROP)' Info.plist | sed $(PLIST_ID_SED) -e 's/0x06c88086 0x7a508086/$(RPLMATCH)/' > $(OUT)/Contents/Info.plist
 	$(CXX) $(CXXFLAGS) $(SRCS) -o $(OUT)/Contents/MacOS/OhMyDSP $(LDFLAGS)
 	codesign -f -s - $(OUT)
 

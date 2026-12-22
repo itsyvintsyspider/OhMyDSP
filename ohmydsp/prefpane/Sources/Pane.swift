@@ -173,8 +173,8 @@ final class OhMyDSPPane: NSPreferencePane {
         let rpl = plat?.device == 0x51ca || snapshot.isSession
         sessionRow.isHidden = !rpl; startupRow.isHidden = !rpl
         if let p = plat {
-            hardware.set(p.verdict == .supported ? .ok : p.verdict == .notYet || p.verdict == .unknown ? .idle : .bad,
-                         p.verdict == .supported ? p.name : p.verdict == .dspOff ? "DSP off in firmware setup" : p.verdict == .noSOF ? "\(p.name): no SOF firmware" : "\(p.name): not supported yet")
+            hardware.set(p.verdict == .supported ? .ok : p.verdict == .experimental || p.verdict == .notYet || p.verdict == .unknown ? .idle : .bad,
+                         p.verdict == .supported ? p.name : p.experimental ? "\(p.name) (experimental)" : p.verdict == .dspOff ? "DSP off in firmware setup" : p.verdict == .noSOF ? "\(p.name): no SOF firmware" : "\(p.name): not supported yet")
             hardware.toolTip = "\(p.cpu)\nPCI \(p.pciID), class 0x\(String(p.pciClass, radix: 16))" + (p.profileSummary.map { "\n\($0)" } ?? "")
         } else { hardware.set(.bad, "No Intel audio controller"); hardware.toolTip = nil }
         firmware.set(fw ? .ok : .idle, fw ? "Installed" : downloading ? "Downloading…" : "Not installed")
@@ -185,7 +185,8 @@ final class OhMyDSPPane: NSPreferencePane {
         hint.stringValue = plat == nil ? "No Intel audio controller was found." : plat?.problem ??
             (!loaded ? "The kernel extension is loaded at boot by OpenCore: add OhMyDSP.kext to Kernel > Add, after Lilu, and restart." :
              !fw || !installed ? "Install… downloads the SOF firmware if needed (17 MB, checked), then installs the background service and the audio driver." :
-             dev == nil && restartHint ? "Restart your Mac once so the kernel extension can load the firmware." : "")
+             dev == nil && restartHint ? "Restart your Mac once so the kernel extension can load the firmware." :
+             dev == nil && plat?.experimental == true ? "\(plat!.name) support is experimental: the kernel extension only drives the DSP with the boot-arg -ohmydspexp." : "")
         if rpl {
             kext.set(snapshot.kernelStatus.health, snapshot.kernelStatus.text)
             if let p = plat {
@@ -263,7 +264,7 @@ final class OhMyDSPPane: NSPreferencePane {
         let actions = setupActions()
         guard (arg == "uninstall" ? actions.uninstall : actions.install), let res = Bundle(for: OhMyDSPPane.self).resourcePath else { return }
         busy = true; refresh()
-        let fw = firmware.map { "FIRMWARE_DIR='\($0.path)' FIRMWARE_SHA256='\(DMICFirmware.sha256)' " } ?? ""
+        let fw = firmware.map { "FIRMWARE_DIR='\($0.path)' FIRMWARE_FILE='\(DMICFirmware.file)' FIRMWARE_SHA256='\(DMICFirmware.sha256)' " } ?? ""
         let cmd = "\(fw)PAYLOAD='\(res)' /bin/sh '\(res)/install-userspace.sh' \(arg)"
         DispatchQueue.global().async {
             var err: NSDictionary?

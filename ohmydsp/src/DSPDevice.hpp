@@ -14,9 +14,22 @@
 #include <IOKit/IODMACommand.h>
 #include <libkern/c++/OSData.h>
 
+// What differs between the supported PCH audio DSPs (sof-linux intel/cnl.c cnl_chip_info, intel/tgl.c adls_chip_info, intel/pci-*.c).
+struct DSPPlatform {
+    UInt16 device;              // PCI device id (vendor 8086)
+    const char *name;
+    const char *fwPath;         // signed SOF IPC3 image in /Library (never committed)
+    UInt32 fwSize;              // exact file size; the image is refused otherwise
+    UInt32 hostCores;           // cores the host powers itself (host_managed_cores_mask); the others are firmware-managed
+    UInt32 idleAdspcs;          // ADSPCS before any power-up; 0 = unknown, then only "every core off, host cores in reset+stall" is required
+    bool iccmax;                // cAVS 2.x: Linux boots through hda_dsp_cl_boot_firmware_iccmax (an extra capture stream is prepared)
+    bool verified;              // tested end to end on real hardware
+};
+
 class DSPDevice {
 public:
     typedef void (*LogFn)(void *ctx, const char *fmt, ...);
+    static const DSPPlatform *platformFor(UInt16 device);   // nullptr when the device is not in the table
     enum : UInt32 { CAPTURE_BYTES = 1u << 20, CAPTURE_PERIOD = 8192 };   // 1 MiB ring, 48 kHz S32 2 ch = 384 B/ms
     // SOF IPC4 pipeline state ABI (ipc4/pipeline.h). Keep these named so a
     // successful mailbox reply cannot hide an accidentally shifted state.
@@ -72,6 +85,8 @@ public:
     UInt32 captureBytes() const { return capBytes; }
     UInt32 ipcMessages() const { return ipcCount; }
     bool dryRun() const { return dry; }
+    const DSPPlatform *platform() const { return plat; }
+    UInt32 inputStreams() const { return numIn; }
 
 private:
     struct Buf {
@@ -102,8 +117,19 @@ private:
     volatile UInt8 *b0, *b4; size_t len0, len4;
     bool dry;
     LogFn logFn; void *logCtx;
+    void iccmaxPrepare();                        // cAVS 2.x: prepare (never run) a capture stream around the ROM boot, as Linux does
+    void iccmaxUndo();
+    const DSPPlatform *plat;
+    UInt32 cores = 0xF;                        // plat->hostCores
+    UInt32 fwSize = 0, payloadOff = 0;         // firmware file size, extended manifest size (= offset of the signed $CPD payload)
+    UInt32 numIn = 7, numOut = 9;              // GCAP stream counts (read in checkIdle)
+    UInt32 clIdx = 8, clTag = 2;               // code-loader stream: second output descriptor (SD8 on Comet Lake-H), playback tag
     UInt32 ppBase = 0, spibBase = 0;           // BAR0 offsets of PP and SPIB capabilities
-    UInt32 sdOff;                              // code-loader stream SD8 register block
+    UInt32 sdOff;                              // code-loader stream register block
+    // ICCMAX stream (cAVS 2.x only): 4 KiB capture buffer, prepared during the ROM boot, never started
+    IOBufferMemoryDescriptor *icBuf = nullptr, *icBdl = nullptr;
+    IODMACommand *icCmd = nullptr, *icBdlCmd = nullptr;
+    UInt64 icBdlIova = 0; int icIdx = -1; bool icTouched = false;
     UInt32 savedPG = 0, savedCG = 0, savedEM2 = 0;
     UInt32 downbox = 0, downSize = 0, upbox = 0, upSize = 0;   // mailbox windows (BAR4 offsets) from the firmware's ext manifest
     bool gatingChanged = false, streamTouched = false, dspPowered = false;

@@ -48,7 +48,7 @@ bool OhMyDSP::bootDSP(IOPCIDevice *pci, volatile UInt8 *b0, size_t len0, volatil
         // Phase 4 steps 4.2-4.5 (need the full 19-message pipeline): capture stream, PCM_PARAMS, DMA RUN, TRIG_START, measure, stop
         if (ok && p4 >= 2 && p4 <= 5) {
             if (dry) LOG("P4.2 skipped: dry run");
-            else if (p3n < 19 || hw.ipcMessages() < 19 || sdi < 0 || sdi > 6) LOG("P4.2 skipped: needs ohmydsp_p3_n=19 and a valid input stream (sd=%d)", sdi);
+            else if (p3n < 19 || hw.ipcMessages() < 19 || sdi < 0 || sdi >= (int)hw.inputStreams()) LOG("P4.2 skipped: needs ohmydsp_p3_n=19 and a valid input stream (sd=%d)", sdi);
             else {
                 bool fail = false;
                 const UInt32 capBytes = DSPDevice::CAPTURE_BYTES;

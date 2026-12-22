@@ -144,6 +144,8 @@ first start, wait about 30 s (the `ohmydsp_delay` default) before the pane repor
 | `ohmydsp_ts=N` | 0 | `0` stamps the exact ring wrap time, `1` stamps "now" (only for timestamp debugging). |
 | `ohmydsp_raw=1` | off | Disable the mic join: left = mic A, right = mic B (diagnostics). |
 | `ohmydsp_audio=N` | 2 | `0` no audio device, `1` synthetic 1 kHz tone, `2` live microphones. |
+| `-ohmydspexp` | off | Allow hardware writes on a platform still marked experimental (none at the moment; meant for new ports). Without it only the read-only probe runs there. |
+| `ohmydsp_iccmax=N` | 1 | cAVS 2.x only: `1` prepares the ICCMAX capture stream around the ROM boot as Linux does, `0` skips it. |
 
 Out-of-range values are logged and replaced by the default; the effective configuration is logged once as `OhMyDSP: config: ...`.
 Not OhMyDSP arguments, but present on the tested machine: `alcid=31` (AppleALC layout for the ALC285, needed for output and the headset) and
@@ -156,7 +158,8 @@ The pane downloads the Sound Open Firmware image itself from the official [sof-b
 (`sof/intel-signed/sof-cnl.ri`, also the Comet Lake image; the unsigned `community/` build does not work). Both the download and the extracted file are
 checked against pinned SHA-256 values, and the installer re-checks the installed copy. The firmware is Intel's, under its own licence
 (`LICENCE.Intel`, installed next to it); it is never stored in this repository.
-For the local Raptor Lake machine, sof-bin also provides an Intel-signed IPC4 image at
+On Raptor Lake-S (`8086:7a50`) the pane extracts `sof/intel-signed/sof-adl-s.ri` from the same archive and installs it as `sof-rpl-s.ri`.
+For the local Raptor Lake machine (`8086:51ca`), sof-bin also provides an Intel-signed IPC4 image at
 `sof-ipc4/rpl/intel-signed/sof-rpl.ri`. Separate manual experimental tools use this image with recovered NHLT and IPC4 topology controls. Short on-demand sessions and the first CoreAudio recording after reboot passed on the reference machine. Use the [CoreAudio stability tools](docs/coreaudio-stability-tools.md) for repeatable qualification; the preference pane supports RPL status monitoring, while RPL installation/removal remains separate work.
 The DMIC pipeline blob `ohmydsp/data/dmic-p10.ipc` is generated from the SOF topology with `tools/gen-ipc3-dmic.py` (see its header) and bundled into the pane.
 The Comet Lake clock and silent-recovery changes in this revision are covered by builds and offline regression tests. A new hardware run on the reference ThinkPad is pending. The compatibility table records the earlier hardware results.
@@ -170,12 +173,13 @@ A later version will build the pipeline from the machine's NHLT table instead.
 | Platform | Status |
 |---|---|
 | Comet Lake-H (ThinkPad P1 Gen 3, `8086:06c8`), one working DMIC | **Works** (capture, recovery, sleep/wake) |
+| Raptor Lake-S PCH (`8086:7a50`, Acer Predator PHN16-71, i5-13500HX), one working DMIC | **Works** over IPC3 with `sof-rpl-s.ri` (macOS 15.8.3). Hour-long calls were made before the IPC4 merge; the merged code has had one boot and a 3 s recording with no missing frames. Sleep/wake not tested. See [docs/raptor-lake-port.md](docs/raptor-lake-port.md) |
 | Raptor Lake (`8086:51ca`, Lenovo 21JK004DCD) | **Experimental system input verified in short sessions on this machine.** IPC4 capture and the CoreAudio input path recorded speech with successful repeated startup/cleanup. Long-session, multi-client and sleep/wake qualification remain pending; this is not general RPL support. See [system-input results](docs/2026-11-24-rpl-startup-loader.md#verified-baseline-after-the-snapshot-fix). The Comet Lake IPC3 profile remains unsuitable. |
 | Other Intel cAVS 1.5 / 1.8 / 2.x laptops | Untested. PCI ID matching, register layout and the pipeline are still specific to the above |
 | Skylake / Kaby Lake (e.g. ThinkPad X1 Carbon 6th Gen) | **Not possible**: Intel's DSP there has no Sound Open Firmware. The pane detects it and says so |
 
 The pane checks the machine before installing anything: the PCH audio device ID, whether the DSP is enabled in the firmware setup (PCI class `0x0401`, not `0x0403`),
-and whether SOF firmware exists for it. Only Comet Lake-H can be installed today; other IDs are reported as "not supported yet" instead of loading unverified firmware.
+and whether SOF firmware exists for it. Only Comet Lake-H and Raptor Lake-S (`8086:7a50`) can be installed today; other IDs are reported as "not supported yet" instead of loading unverified firmware.
 
 Known limits: of the two microphones only one is reachable on this laptop (see [docs/2026-11-06-mic-a-experiments.md](docs/2026-11-06-mic-a-experiments.md));
 output and headset stay on AppleALC; the first DSP start after a failed boot may need a full power-off.

@@ -2,7 +2,7 @@
 # Phase 6.1c: install / remove the userspace half (root daemon + AudioServerPlugIn). Build first: make -C ohmydsp/userspace
 # Usage: sudo sh tools/install-userspace.sh            install (or update) and restart coreaudiod
 #        sudo sh tools/install-userspace.sh uninstall   remove everything again
-# Optional env: FIRMWARE_DIR (+ FIRMWARE_SHA256) = folder with sof-cnl.ri and LICENCE.Intel to install; the pane passes the firmware it downloaded.
+# Optional env: FIRMWARE_DIR (+ FIRMWARE_SHA256, FIRMWARE_FILE = sof-cnl.ri by default) = folder with the firmware image and LICENCE.Intel to install; the pane passes the firmware it downloaded.
 # Needs no kext approval and no reboot. coreaudiod restarts for a moment (audio glitches, no data loss).
 set -e
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"; B="${PAYLOAD:-$ROOT/ohmydsp/userspace/build}"   # PAYLOAD: directory with ohmydspd + OhMyDSP.driver (the pane passes its Resources)
@@ -15,8 +15,10 @@ fi
 [ -x "$B/ohmydspd" ] && [ -d "$B/OhMyDSP.driver" ] || { echo "build first: make -C ohmydsp/userspace"; exit 1; }
 mkdir -p "$DDIR"
 if [ -n "$FIRMWARE_DIR" ]; then
-    cp "$FIRMWARE_DIR/sof-cnl.ri" "$FIRMWARE_DIR/LICENCE.Intel" "$DDIR/"
-    [ "$(shasum -a 256 "$DDIR/sof-cnl.ri" | cut -d' ' -f1)" = "$FIRMWARE_SHA256" ] || { rm -f "$DDIR/sof-cnl.ri"; echo "firmware checksum mismatch"; exit 1; }
+    FW="${FIRMWARE_FILE:-sof-cnl.ri}"
+    case "$FW" in sof-cnl.ri|sof-rpl-s.ri) ;; *) echo "unknown firmware file $FW"; exit 1;; esac
+    cp "$FIRMWARE_DIR/$FW" "$FIRMWARE_DIR/LICENCE.Intel" "$DDIR/"
+    [ "$(shasum -a 256 "$DDIR/$FW" | cut -d' ' -f1)" = "$FIRMWARE_SHA256" ] || { rm -f "$DDIR/$FW"; echo "firmware checksum mismatch"; exit 1; }
 fi
 [ -f "$B/dmic-p10.ipc" ] && cp "$B/dmic-p10.ipc" "$DDIR/"
 cp "$B/ohmydspd" "$DST"; chown -R root:wheel "$DDIR"; chmod 755 "$DST"

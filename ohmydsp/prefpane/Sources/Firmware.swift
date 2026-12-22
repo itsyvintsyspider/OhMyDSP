@@ -1,22 +1,32 @@
 import Foundation
 import CryptoKit
 
-/// The Sound Open Firmware image for Comet Lake / Cannon Lake: where it lives, and how it is fetched.
+/// One signed SOF IPC3 image: `source` is the file inside sof-bin's sof/intel-signed/, installed under the name the kernel extension loads.
+struct DMICFirmwareImage { let file: String, source: String, size: Int, sha256: String }
+
+/// The Sound Open Firmware image for the detected platform: where it lives, and how it is fetched.
 enum DMICFirmware {
     static let dir = "/Library/Application Support/OhMyDSP"
-    static let file = "sof-cnl.ri"
-    static let size = 557_824
-    static let sha256 = "c5119cfca9c4bdf5ab87a87af08fb8fb2bf92767e0f070ea4eb52a877f10359e"   // intel-signed/sof-cnl.ri, identical in sof-bin 2025.05 .. 2026.09.2
+    // intel-signed/sof-cnl.ri, identical in sof-bin 2025.05 .. 2026.09.2. sof-rpl-s.ri is a link to intel-signed/sof-adl-s.ri there
+    // (2.2.0-57864, the build Linux loads on Raptor Lake-S); same extended manifest and mailbox layout as sof-cnl.ri.
+    static let images: [UInt16: DMICFirmwareImage] = [
+        0x06c8: DMICFirmwareImage(file: "sof-cnl.ri", source: "sof-cnl.ri", size: 557_824, sha256: "c5119cfca9c4bdf5ab87a87af08fb8fb2bf92767e0f070ea4eb52a877f10359e"),
+        0x7a50: DMICFirmwareImage(file: "sof-rpl-s.ri", source: "sof-adl-s.ri", size: 447_232, sha256: "1bddc1c6e26de3ae37f914305a0d619fa51e1b2fa3ebc5a64550b3464cf13188"),
+    ]
+    static var current: DMICFirmwareImage { images[DMICPlatform.detect()?.device ?? 0x06c8] ?? images[0x06c8]! }
+    static var file: String { current.file }
+    static var sha256: String { current.sha256 }
 
     static var installed: Bool {
-        (try? FileManager.default.attributesOfItem(atPath: "\(dir)/\(file)")[.size] as? Int) == size
+        let fw = current
+        return (try? FileManager.default.attributesOfItem(atPath: "\(dir)/\(fw.file)")[.size] as? Int) == fw.size
     }
 }
 
 struct FirmwareError: LocalizedError { let errorDescription: String? }
 
 /// Downloads the pinned sof-bin release over HTTPS, checks the tarball and the extracted image against known SHA-256 values, and leaves
-/// `sof-cnl.ri` + `LICENCE.Intel` in a temporary folder. Nothing is installed here; the installer copies the folder (and re-checks the hash).
+/// the platform's image + `LICENCE.Intel` in a temporary folder. Nothing is installed here; the installer copies the folder (and re-checks the hash).
 /// Callbacks arrive on the main queue.
 final class FirmwareDownload: NSObject, URLSessionDownloadDelegate {
     private static let release = "2026.09.2"
@@ -56,14 +66,14 @@ final class FirmwareDownload: NSObject, URLSessionDownloadDelegate {
         guard hex(SHA256.hash(data: data)) == tarballSHA256 else { throw FirmwareError(errorDescription: "The download does not match the expected checksum, so it was discarded.") }
         let out = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("ohmydsp-fw-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
-        let root = "sof-bin-\(release)"
+        let root = "sof-bin-\(release)", img = DMICFirmware.current
         let tar = Process(); tar.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
-        tar.arguments = ["-xzf", tarball.path, "-C", out.path, "--strip-components=1", "\(root)/sof/intel-signed/\(DMICFirmware.file)", "\(root)/LICENCE.Intel"]
+        tar.arguments = ["-xzf", tarball.path, "-C", out.path, "--strip-components=1", "\(root)/sof/intel-signed/\(img.source)", "\(root)/LICENCE.Intel"]
         try tar.run(); tar.waitUntilExit()
-        let ri = out.appendingPathComponent("sof/intel-signed/\(DMICFirmware.file)")
-        guard tar.terminationStatus == 0, let fw = try? Data(contentsOf: ri), fw.count == DMICFirmware.size, hex(SHA256.hash(data: fw)) == DMICFirmware.sha256
+        let ri = out.appendingPathComponent("sof/intel-signed/\(img.source)")
+        guard tar.terminationStatus == 0, let fw = try? Data(contentsOf: ri), fw.count == img.size, hex(SHA256.hash(data: fw)) == img.sha256
         else { throw FirmwareError(errorDescription: "The firmware image in the download is not the expected file.") }
-        try FileManager.default.moveItem(at: ri, to: out.appendingPathComponent(DMICFirmware.file))
+        try FileManager.default.moveItem(at: ri, to: out.appendingPathComponent(img.file))
         return out
     }
 }

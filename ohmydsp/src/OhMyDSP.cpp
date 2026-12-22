@@ -332,8 +332,16 @@ void OhMyDSP::runProbe(IOPCIDevice *pci)
 
     // Phase 5.3 (boot-arg ohmydsp_audio=2): live microphones. The audio engine owns the DSP (power-up on engine start), the Phase 2-4 harness is not used.
     // Phase 2 (DSP power-up + firmware load) only when explicitly requested by boot-arg; see docs/phase2-plan.md.
-    const int au = gCfg.audio;
+    int au = gCfg.audio;
     int p2 = 0; PE_parse_boot_argn("ohmydsp_p2", &p2, sizeof(p2));
+    // A platform that has not been verified end to end only gets the read-only probe above and dry runs, unless -ohmydspexp is set.
+    const UInt16 devId = pci->configRead16(0x02);
+    const DSPPlatform *plat = DSPDevice::platformFor(devId);
+    if (!plat) { LOG("device 8086:%04x is not in the platform table: read-only probe only", devId); au = 0; p2 = 0; }
+    else if (!plat->verified && !gCfg.exp) {
+        LOG("%s (8086:%04x) is not verified yet: hardware writes need the boot-arg -ohmydspexp (read-only probe%s only)", plat->name, devId, p2 == 2 ? " and dry run" : "");
+        au = 0; if (p2 == 1) p2 = 0;
+    } else LOG("platform %s (8086:%04x)%s", plat->name, devId, plat->verified ? "" : ", experimental (-ohmydspexp)");
     bool kept = false;
     if (au == 2) {
         if (p2) LOG("ohmydsp_audio=2 and ohmydsp_p2 both set: the audio engine owns the DSP, the Phase 2-4 harness is skipped");

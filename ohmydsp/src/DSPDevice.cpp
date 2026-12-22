@@ -1,6 +1,7 @@
 // Phase 5.2: see DSPDevice.hpp. Code moved from DSPBoot.cpp (Phase 2 power-up/firmware, Phase 3 IPC replay, Phase 4 capture stream).
 // Mirrors sof-linux/sound/soc/sof/intel cl_dsp_init / hda_cl_* and hda_dsp_stream_* (see docs/phase2-plan.md, docs/phase4-plan.md).
 #include "DSPDevice.hpp"
+#include "Config.hpp"
 #include <os/log.h>
 #include <IOKit/IOLib.h>
 #include <sys/vnode.h>
@@ -24,31 +25,41 @@ enum : UInt32 {
     ROM_IPC_CONTROL = 0x01000000, ROM_IPC_PURGE_FW = 0x00004000, ROM_STREAM_SHIFT = 9,
     FSR_MASK = 0x00FFFFFF, FSR_INIT_DONE = 1, FSR_FW_ENTERED = 5,
     IPC_FW_READY = 0x70000000,
-    CORES_ALL = 0xF, CORE0 = 0x1,
+    CORE0 = 0x1,
     SD_BASE = 0x80, SD_STRIDE = 0x20,
     SD_CTL_SRST = 0x1, SD_CTL_RUN = 0x2, SD_CTL_INTS = 0x1C, SD_TAG_SHIFT = 20,
     SD_STS = 0x03, SD_CBL = 0x08, SD_LVI = 0x0C, SD_FMT = 0x12, SD_BDLPL = 0x18, SD_BDLPU = 0x1C,
     HDA_CL_STREAM_FORMAT = 0x40,
     EM2 = 0x1030, EM2_L1SEN = 1u << 13,
     PCI_PGCTL = 0x44, PGCTL_ADSPPGD = 1u << 2, PCI_CGCTL = 0x48, CGCTL_ADSPDCGE = 1u << 1,
-#ifdef OHMYDSP_RPL_LIVE
-    FW_SIZE_EXPECTED = 707036, PAYLOAD_OFF = 0x9dc,
-#else
-    FW_SIZE_EXPECTED = 557824, PAYLOAD_OFF = 0x300,
-#endif
-    STREAM_INDEX = 8, STREAM_TAG = 2,       // free playback descriptor SD8 (Phase 1 log); AppleHDA uses out SD7 tag 1
+    FW_MAX = 1u << 20,
+    ICCMAX_BYTES = 4096,
     P4_PERIOD = DSPDevice::CAPTURE_PERIOD, P4_FMT = 0x0041, P4_COMP_HOST = 50,
 };
-#ifdef OHMYDSP_RPL_LIVE
-static const char *kFwPath = "/Library/Application Support/OhMyDSP/rpl/sof-rpl.ri";
-#else
-static const char *kFwPath = "/Library/Application Support/OhMyDSP/sof-cnl.ri";
-#endif
 #if defined(OHMYDSP_RPL_IPC4_MODULE_PROBE) || defined(OHMYDSP_RPL_IPC4_BIND_PROBE) || defined(OHMYDSP_RPL_IPC4_CAPTURE_PROBE) || defined(OHMYDSP_RPL_IPC4_CAPTURE_DMA_PROBE) || defined(OHMYDSP_RPL_IPC4_SESSION)
 static const char *kBlobPath = "/Library/Application Support/OhMyDSP/rpl/rpl-dmic.i4pc";
 #else
 static const char *kBlobPath = "/Library/Application Support/OhMyDSP/dmic-p10.ipc";
 #endif
+
+// Comet Lake-H: the reference machine (cnl_chip_info: 4 host-managed cores, idle ADSPCS 0x0f0f measured in Phase 1).
+// Raptor Lake-S PCH (also the HX laptops): adls_chip_info (cAVS 2.5, 2 cores, only core 0 host-managed), firmware sof-rpl-s.ri, which sof-bin
+// ships as a link to intel-signed/sof-adl-s.ri (447232 bytes in v2.2, the same 2.2.0-57864 build Linux loads there). Idle ADSPCS 0x0303
+// measured by the read-only probe on an Acer PHN16-71 (2026-11-28; GCAP 0x9701 as on CML, so the code loader is SD8 there too).
+// The IPC4 builds (RPL=1 LIVE=1) only know 8086:51ca, the IPC3 builds only the two IPC3 platforms, so neither can drive the other's hardware.
+static const DSPPlatform kPlatforms[] = {
+#ifdef OHMYDSP_RPL_LIVE
+    { 0x51ca, "Raptor Lake-P/U/H (IPC4)", "/Library/Application Support/OhMyDSP/rpl/sof-rpl.ri", 707036, 0x1, 0x00000f0f, false, false },
+#else
+    { 0x06c8, "Comet Lake-H",  "/Library/Application Support/OhMyDSP/sof-cnl.ri",   557824, 0xF, 0x00000f0f, false, true  },
+    { 0x7a50, "Raptor Lake-S", "/Library/Application Support/OhMyDSP/sof-rpl-s.ri", 447232, 0x1, 0x00000303, true,  true  },
+#endif
+};
+const DSPPlatform *DSPDevice::platformFor(UInt16 device)
+{
+    for (const DSPPlatform &p : kPlatforms) if (p.device == device) return &p;
+    return nullptr;
+}
 
 static inline UInt32 r32(volatile UInt8 *b, UInt32 o) { return *(volatile UInt32 *)(b + o); }
 static inline UInt16 r16(volatile UInt8 *b, UInt32 o) { return *(volatile UInt16 *)(b + o); }
@@ -57,7 +68,11 @@ static inline void raw16(volatile UInt8 *b, UInt32 o, UInt16 v) { *(volatile UIn
 static inline void raw8(volatile UInt8 *b, UInt32 o, UInt8 v) { *(volatile UInt8 *)(b + o) = v; __atomic_thread_fence(__ATOMIC_SEQ_CST); }
 
 DSPDevice::DSPDevice(IOPCIDevice *p, volatile UInt8 *bar0, size_t l0, volatile UInt8 *bar4, size_t l4, bool dryRun, LogFn log, void *ctx)
-    : pci(p), b0(bar0), b4(bar4), len0(l0), len4(l4), dry(dryRun), logFn(log), logCtx(ctx), sdOff(SD_BASE + SD_STRIDE * STREAM_INDEX) {}
+    : pci(p), b0(bar0), b4(bar4), len0(l0), len4(l4), dry(dryRun), logFn(log), logCtx(ctx), sdOff(SD_BASE + SD_STRIDE * 8)
+{
+    plat = platformFor(p->configRead16(0x02));
+    if (plat) { cores = plat->hostCores; fwSize = plat->fwSize; }
+}
 
 void *DSPDevice::operator new(size_t sz) { return IOMalloc(sz); }
 void DSPDevice::operator delete(void *p, size_t sz) { if (p) IOFree(p, sz); }
@@ -83,6 +98,10 @@ DSPDevice::~DSPDevice()
 {
     if (traceArchive) IOFree(traceArchive, TRACE_ARCHIVE_CAPACITY);
     if (!stuck) freeBuffers(pb);   // a stream whose RUN bit could not be cleared keeps its buffers (deliberate leak, see freeStream)
+    if (icCmd) { icCmd->clearMemoryDescriptor(); icCmd->release(); }
+    if (icBdlCmd) { icBdlCmd->clearMemoryDescriptor(); icBdlCmd->release(); }
+    if (icBuf) icBuf->release();
+    if (icBdl) icBdl->release();
     if (fwCmd) { fwCmd->clearMemoryDescriptor(); fwCmd->release(); }
     if (bdlCmd) { bdlCmd->clearMemoryDescriptor(); bdlCmd->release(); }
     if (fwBuf) fwBuf->release();
@@ -140,14 +159,28 @@ bool DSPDevice::loadFile(const char *path, UInt32 maxSize, OSData **out)
 bool DSPDevice::checkIdle()
 {
     UInt16 cmd = pci->configRead16(0x04);
+    if (!plat) { LOG("ABORT: PCI device 8086:%04x is not in the platform table", (unsigned)pci->configRead16(0x02)); return false; }
+    // stream layout from GCAP: inputs first, then outputs. The code loader takes the second output descriptor (SD8 / tag 2 on Comet Lake-H,
+    // where AppleHDA plays on the first one, SD7 tag 1).
+    UInt16 gcap = r16(b0, 0x00);
+    numIn = (gcap >> 8) & 0xF; numOut = (gcap >> 12) & 0xF;
+    // descriptors SD0..SD(in+out-1) must fit in BAR0 (16 of them on Comet Lake-H and Raptor Lake-S: GCAP 0x9701)
+    if (numIn < 1 || numOut < 2 || SD_BASE + SD_STRIDE * (numIn + numOut) > len0) { LOG("ABORT: unexpected GCAP 0x%04x (in=%u out=%u)", gcap, numIn, numOut); return false; }
+    clIdx = numIn + 1; clTag = clIdx - numIn + 1; sdOff = SD_BASE + SD_STRIDE * clIdx;
     UInt32 adspcs = r32(b4, ADSPCS);
     UInt32 gctl = r32(b0, 0x08);
     UInt32 sdCtl = r32(b0, sdOff), sdCbl = r32(b0, sdOff + SD_CBL);
-    LOG("PRECHECK cmd=0x%04x ADSPCS=0x%08x GCTL=0x%08x SD%u CTL=0x%08x CBL=0x%08x", cmd, adspcs, gctl, STREAM_INDEX, sdCtl, sdCbl);
+    LOG("PRECHECK %s cmd=0x%04x GCAP=0x%04x ADSPCS=0x%08x GCTL=0x%08x SD%u CTL=0x%08x CBL=0x%08x", plat->name, cmd, gcap, adspcs, gctl, clIdx, sdCtl, sdCbl);
     if (!(cmd & 2) || (gctl & 1) == 0) { LOG("ABORT: memory decode off or HDA controller not out of reset"); return false; }
-    if (adspcs != 0x00000f0f) { LOG("ABORT: DSP not in the virgin idle state (ADSPCS != 0x00000f0f)"); return false; }
-    if ((sdCtl & ~0x00040000u) != 0) { LOG("ABORT: SD%u CTL not in the untouched state", STREAM_INDEX); return false; }
-    if (sdCbl != 0) { LOG("ABORT: SD%u CBL non-zero, in use", STREAM_INDEX); return false; }
+    if (plat->idleAdspcs) {
+        if (adspcs != plat->idleAdspcs) { LOG("ABORT: DSP not in the virgin idle state (ADSPCS != 0x%08x)", plat->idleAdspcs); return false; }
+    } else {   // idle value not measured yet: every core powered off (SPA/CPA clear), host cores held in reset + stall
+        UInt32 hostRS = (cores << 8) | cores;
+        if (adspcs == 0xffffffff || (adspcs & 0xFFFF0000u) || (adspcs & hostRS) != hostRS) {
+            LOG("ABORT: DSP not idle (ADSPCS=0x%08x: needs SPA/CPA clear and CRST+CSTALL set for cores 0x%x)", adspcs, cores); return false; }
+    }
+    if ((sdCtl & ~0x00040000u) != 0) { LOG("ABORT: SD%u CTL not in the untouched state", clIdx); return false; }
+    if (sdCbl != 0) { LOG("ABORT: SD%u CBL non-zero, in use", clIdx); return false; }
     // capability walk (read-only) for PP (id 3) and SPIB (id 4)
     {
         UInt32 off = r32(b0, 0x14) & 0xffff;
@@ -253,7 +286,7 @@ bool DSPDevice::streamPrecheck(int sdi)
             r32(b0, spibBase + 8 + 8 * i));
     }
     bool pass = true;
-    if (sdi < 0 || sdi > 6) { LOG("P4.1 FAIL: SD%d is not an input stream (GCAP: 7 inputs)", sdi); pass = false; }
+    if (sdi < 0 || sdi >= (int)numIn) { LOG("P4.1 FAIL: SD%d is not an input stream (GCAP: %u inputs)", sdi, numIn); pass = false; }
     else {
         UInt32 s = SD_BASE + SD_STRIDE * sdi, ctl = r32(b0, s);
         bool idle = !(ctl & SD_CTL_RUN) && ((ctl >> SD_TAG_SHIFT) & 0xF) == 0 && r32(b0, s + SD_CBL) == 0 &&
@@ -303,29 +336,34 @@ bool DSPDevice::loadPipelineBlob()
 // ---- firmware file + code-loader DMA buffers (no register writes) ----
 bool DSPDevice::loadFirmware()
 {
-    const UInt32 payload = FW_SIZE_EXPECTED - PAYLOAD_OFF;
+    if (!plat || fwSize < 0x1000 || fwSize > FW_MAX) { LOG("ABORT: no firmware known for this platform"); return false; }
+    UInt32 payload = 0;
     {
+        const char *fwPath = plat->fwPath;
         vfs_context_t ctx = vfs_context_current();
         vnode_t vp = nullptr;
-        int err = vnode_open(kFwPath, FREAD, 0, 0, &vp, ctx);
-        if (err) { LOG("ABORT: cannot open firmware %s (err %d). See docs/phase2-plan.md", kFwPath, err); return false; }
+        int err = vnode_open(fwPath, FREAD, 0, 0, &vp, ctx);
+        if (err) { LOG("ABORT: cannot open firmware %s (err %d). See docs/phase2-plan.md", fwPath, err); return false; }
         struct vnode_attr va; VATTR_INIT(&va); VATTR_WANTED(&va, va_data_size);
         off_t sz = (vnode_getattr(vp, &va, ctx) == 0 && VATTR_IS_SUPPORTED(&va, va_data_size)) ? (off_t)va.va_data_size : -1;
-        if (sz != FW_SIZE_EXPECTED) { LOG("ABORT: firmware size %lld != %d", (long long)sz, FW_SIZE_EXPECTED); vnode_close(vp, FREAD, ctx); return false; }
-        UInt8 *tmp = (UInt8 *)IOMalloc(FW_SIZE_EXPECTED);
+        if (sz != (off_t)fwSize) { LOG("ABORT: firmware size %lld != %u", (long long)sz, fwSize); vnode_close(vp, FREAD, ctx); return false; }
+        UInt8 *tmp = (UInt8 *)IOMalloc(fwSize);
         int resid = 0;
-        err = tmp ? vn_rdwr(UIO_READ, vp, (caddr_t)tmp, FW_SIZE_EXPECTED, 0, UIO_SYSSPACE, IO_NODELOCKED, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx)) : ENOMEM;
+        err = tmp ? vn_rdwr(UIO_READ, vp, (caddr_t)tmp, (int)fwSize, 0, UIO_SYSSPACE, IO_NODELOCKED, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx)) : ENOMEM;
         vnode_close(vp, FREAD, ctx);
-        if (err || resid) { LOG("ABORT: firmware read failed (err %d resid %d)", err, resid); if (tmp) IOFree(tmp, FW_SIZE_EXPECTED); return false; }
+        if (err || resid) { LOG("ABORT: firmware read failed (err %d resid %d)", err, resid); if (tmp) IOFree(tmp, fwSize); return false; }
         UInt32 magic = *(UInt32 *)tmp, full = *(UInt32 *)(tmp + 4);
 #ifdef OHMYDSP_RPL_LIVE
-        bool good = memcmp(tmp, "$AE1", 4) == 0 && full == PAYLOAD_OFF && memcmp(tmp + PAYLOAD_OFF, "$CPD", 4) == 0;
+        // IPC4 image: the signed image starts right after the $AE1 extended manifest
+        bool good = memcmp(tmp, "$AE1", 4) == 0 && full == 0x9dc && memcmp(tmp + full, "$CPD", 4) == 0;
 #else
-        bool good = magic == 0x6e614d58 && full == PAYLOAD_OFF && memcmp(tmp + PAYLOAD_OFF, "$CPD", 4) == 0;
+        // the signed image starts right after the extended manifest (0x300 in sof-cnl.ri); the ROM validates it, the host only DMAs it
+        bool good = magic == 0x6e614d58 && full >= 0x40 && full <= 0x4000 && !(full & 3) && full + 0x1000 <= fwSize && memcmp(tmp + full, "$CPD", 4) == 0;
 #endif
-        LOG("firmware: magic=0x%08x ext_man_size=0x%x payload[0..3]=%02x%02x%02x%02x -> %s", magic, full,
-            tmp[PAYLOAD_OFF], tmp[PAYLOAD_OFF + 1], tmp[PAYLOAD_OFF + 2], tmp[PAYLOAD_OFF + 3], good ? "OK" : "BAD");
-        if (!good) { IOFree(tmp, FW_SIZE_EXPECTED); return false; }
+        if (good) { payloadOff = full; payload = fwSize - full; }
+        LOG("firmware %s: magic=0x%08x ext_man_size=0x%x payload[0..3]=%02x%02x%02x%02x -> %s", fwPath, magic, full,
+            good ? tmp[full] : 0, good ? tmp[full + 1] : 0, good ? tmp[full + 2] : 0, good ? tmp[full + 3] : 0, good ? "OK" : "BAD");
+        if (!good) { IOFree(tmp, fwSize); return false; }
  #ifndef OHMYDSP_RPL_LIVE
         {   // window table from the extended manifest (SOF_EXT_MAN_ELEM_WINDOW=1), as Linux does in ipc3_get_windows (ipc3.c:647)
             // layout: ext_man header {magic, full_size, header_size, version}; elems {type, size, sof_ipc_window{ext_hdr(12), num, elem[24 B]}}
@@ -353,7 +391,7 @@ bool DSPDevice::loadFirmware()
         // fields are zero on this image and must not be used as offsets.
         if (len4 < IPC4_OUTBOX + IPC4_MAX_PAYLOAD || len4 < MBOX_UPLINK + IPC4_MAX_PAYLOAD) {
             LOG("ABORT: BAR4 too small for fixed IPC4 windows (len=0x%zx)", len4);
-            IOFree(tmp, FW_SIZE_EXPECTED);
+            IOFree(tmp, fwSize);
             return false;
         }
         downbox = IPC4_OUTBOX;
@@ -363,8 +401,8 @@ bool DSPDevice::loadFirmware()
         LOG("RPL IPC4 fixed windows: uplink=0x%05x size=0x%x outbox=0x%05x window=0x%x payload-limit=0x%x",
             upbox, upSize, downbox, downSize, IPC4_MAX_PAYLOAD);
  #endif
-        fwFile = OSData::withBytes(tmp + PAYLOAD_OFF, payload);   // only the stripped payload is DMA'd
-        IOFree(tmp, FW_SIZE_EXPECTED);
+        fwFile = OSData::withBytes(tmp + payloadOff, payload);   // only the stripped payload is DMA'd
+        IOFree(tmp, fwSize);
         if (!fwFile) { LOG("ABORT: out of memory"); return false; }
     }
 
@@ -401,6 +439,23 @@ bool DSPDevice::loadFirmware()
         bdlIova = s2.fIOVMAddr;
         LOG("DMA: fw %u bytes in %u BDL entries, BDL IOVA 0x%llx (entry0 addr=0x%08x%08x len=0x%x)", payload, nEnt, bdlIova, bdl[1], bdl[0], bdl[2]);
     }
+    if (plat->iccmax && !icBuf) {   // ICCMAX stream: one contiguous 4 KiB page, BDL of two 2 KiB entries (LVI >= 1)
+        icBuf = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, kIODirectionInOut, ICCMAX_BYTES, mask);
+        icBdl = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, kIODirectionInOut, 4096, mask);
+        icCmd = IODMACommand::withSpecification(kIODMACommandOutputHost64, 64, 0, IODMACommand::kMapped, 0, 1);
+        icBdlCmd = IODMACommand::withSpecification(kIODMACommandOutputHost64, 64, 0, IODMACommand::kMapped, 0, 1);
+        if (!icBuf || !icBdl || !icCmd || !icBdlCmd || icCmd->setMemoryDescriptor(icBuf) != kIOReturnSuccess || icBdlCmd->setMemoryDescriptor(icBdl) != kIOReturnSuccess) {
+            LOG("ABORT: ICCMAX buffer setup failed"); return false; }
+        memset(icBuf->getBytesNoCopy(), 0, ICCMAX_BYTES); memset(icBdl->getBytesNoCopy(), 0, 4096);
+        UInt64 o = 0, ob = 0; IODMACommand::Segment64 s, sb; UInt32 n = 1, nb = 1;
+        if (icCmd->gen64IOVMSegments(&o, &s, &n) != kIOReturnSuccess || s.fLength < ICCMAX_BYTES || icBdlCmd->gen64IOVMSegments(&ob, &sb, &nb) != kIOReturnSuccess || sb.fLength < 4096) {
+            LOG("ABORT: ICCMAX buffer not one segment"); return false; }
+        UInt32 *e = (UInt32 *)icBdl->getBytesNoCopy(); const UInt32 half = ICCMAX_BYTES / 2;
+        e[0] = (UInt32)s.fIOVMAddr; e[1] = (UInt32)(s.fIOVMAddr >> 32); e[2] = half; e[3] = 0;
+        e[4] = (UInt32)(s.fIOVMAddr + half); e[5] = (UInt32)((s.fIOVMAddr + half) >> 32); e[6] = half; e[7] = 0;
+        icBdlIova = sb.fIOVMAddr;
+        LOG("ICCMAX: %u-byte capture buffer at IOVA 0x%llx, BDL IOVA 0x%llx", (UInt32)ICCMAX_BYTES, s.fIOVMAddr, icBdlIova);
+    }
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     return true;
 }
@@ -415,7 +470,53 @@ void DSPDevice::romDiag()
     LOG("ROMDIAG: HIPCIDR=0x%08x HIPCIDA=0x%08x HIPCTDR=0x%08x HIPCTDA=0x%08x HIPCCTL=0x%08x", r32(b4, HIPCIDR), r32(b4, HIPCIDA), r32(b4, HIPCTDR), r32(b4, HIPCTDA), r32(b4, 0xE8));
     LOG("ROMDIAG: PCI cmd=0x%04x CGCTL=0x%08x PGCTL=0x%08x EM2=0x%08x GCTL=0x%08x INTCTL=0x%08x STATESTS=0x%04x PPCTL=0x%08x",
         cmd, cg, pg, r32(b0, EM2), r32(b0, 0x08), r32(b0, 0x20), (unsigned)(*(volatile UInt16 *)(b0 + 0x0E)), ppBase ? r32(b0, ppBase + 0x04) : 0);
-    LOG("ROMDIAG: SD8 CTL=0x%08x LPIB=0x%08x CBL=0x%08x LVI=0x%08x", r32(b0, sdOff), r32(b0, sdOff + 0x04), r32(b0, sdOff + 0x08), r32(b0, sdOff + 0x0C));
+    LOG("ROMDIAG: SD%u CTL=0x%08x LPIB=0x%08x CBL=0x%08x LVI=0x%08x", clIdx, r32(b0, sdOff), r32(b0, sdOff + 0x04), r32(b0, sdOff + 0x08), r32(b0, sdOff + 0x0C));
+}
+
+// ICCMAX (hda_dsp_cl_boot_firmware_iccmax): Linux prepares a 4 KiB capture stream like a code-loader stream (hda_cl_prepare, capture
+// direction) for the duration of the ROM boot and cleans it up afterwards; it is never started. Uses the input descriptor chosen for the
+// microphone (ohmydsp_sd), which is free until the capture stream starts. ohmydsp_iccmax=0 skips it. The LTRP guardband change Linux makes
+// in the same function is NOT copied (exact field unverified).
+void DSPDevice::iccmaxPrepare()
+{
+    if (!plat->iccmax || !icBuf || gCfg.iccmax == 0) { if (plat->iccmax) LOG("ICCMAX stream skipped (%s)", icBuf ? "ohmydsp_iccmax=0" : "no buffer"); return; }
+    const int idx = gCfg.sd;
+    if (idx < 0 || idx >= (int)numIn) { LOG("ICCMAX skipped: ohmydsp_sd=%d is not an input stream", idx); return; }
+    const UInt32 s = SD_BASE + SD_STRIDE * idx, bit = 1u << idx, ctl = r32(b0, s);
+    if ((ctl & SD_CTL_RUN) || ((ctl >> SD_TAG_SHIFT) & 0xF) || r32(b0, s + SD_CBL) || (r32(b0, ppBase + 4) & bit) || (r32(b0, spibBase + 4) & bit)) {
+        LOG("ICCMAX skipped: SD%d is in use (CTL=0x%08x)", idx, ctl); return; }
+    icIdx = idx; icTouched = true;
+    U0(ppBase + 4, bit, bit, "ICCMAX PPCTL: decouple");
+    U0(s, SD_CTL_RUN | SD_CTL_INTS, 0, "ICCMAX SD CTL: clear RUN/int enables");
+    U0(s, SD_CTL_SRST, SD_CTL_SRST, "ICCMAX SD CTL: enter reset");
+    poll(b0, s, SD_CTL_SRST, SD_CTL_SRST, 5, "ICCMAX SD in reset");
+    U0(s, SD_CTL_SRST, 0, "ICCMAX SD CTL: leave reset");
+    poll(b0, s, SD_CTL_SRST, 0, 5, "ICCMAX SD out of reset");
+    W0(s + SD_BDLPL, 0, "ICCMAX BDLPL clear"); W0(s + SD_BDLPU, 0, "ICCMAX BDLPU clear");
+    W0_8(s + SD_STS, SD_CTL_INTS, "ICCMAX STS clear (w1c)");
+    U0(s, 0xF << SD_TAG_SHIFT, (UInt32)(idx + 1) << SD_TAG_SHIFT, "ICCMAX SD CTL: stream tag");
+    W0(s + SD_CBL, ICCMAX_BYTES, "ICCMAX CBL");
+    W0_16(s + SD_FMT, HDA_CL_STREAM_FORMAT, "ICCMAX FORMAT");
+    W0_16(s + SD_LVI, 1, "ICCMAX LVI");
+    W0(s + SD_BDLPL, (UInt32)icBdlIova, "ICCMAX BDLPL"); W0(s + SD_BDLPU, (UInt32)(icBdlIova >> 32), "ICCMAX BDLPU");
+    U0(spibBase + 4, bit, bit, "ICCMAX SPBFCCTL: enable SPIB");
+    W0(spibBase + 0x08 + 0x08 * idx, ICCMAX_BYTES, "ICCMAX SPIB = size");
+}
+
+void DSPDevice::iccmaxUndo()
+{
+    if (!icTouched) return;
+    const UInt32 s = SD_BASE + SD_STRIDE * icIdx, bit = 1u << icIdx;
+    U0(s, SD_CTL_RUN | SD_CTL_INTS, 0, "ICCMAX undo: clear RUN/int enables");
+    U0(s, SD_CTL_SRST, SD_CTL_SRST, "ICCMAX undo: reset"); poll(b0, s, SD_CTL_SRST, SD_CTL_SRST, 5, "ICCMAX undo: in reset");
+    U0(s, SD_CTL_SRST, 0, "ICCMAX undo: leave reset"); poll(b0, s, SD_CTL_SRST, 0, 5, "ICCMAX undo: out of reset");
+    W0(s + SD_BDLPL, 0, "ICCMAX undo: BDLPL"); W0(s + SD_BDLPU, 0, "ICCMAX undo: BDLPU"); W0(s + SD_CBL, 0, "ICCMAX undo: CBL");
+    W0_16(s + SD_FMT, 0, "ICCMAX undo: FORMAT"); W0_16(s + SD_LVI, 0, "ICCMAX undo: LVI");
+    U0(s, 0xF << SD_TAG_SHIFT, 0, "ICCMAX undo: tag");
+    W0(spibBase + 0x08 + 0x08 * icIdx, 0, "ICCMAX undo: SPIB = 0");
+    U0(spibBase + 4, bit, 0, "ICCMAX undo: SPBFCCTL disable");
+    U0(ppBase + 4, bit, 0, "ICCMAX undo: PPCTL couple");
+    icTouched = false; icIdx = -1;
 }
 
 // Polls ROM_STATUS every 20 ms for up to timeoutMs, logging each change; true as soon as INIT_DONE shows up.
@@ -434,7 +535,8 @@ bool DSPDevice::watchRomInitDone(UInt32 timeoutMs)
 
 bool DSPDevice::powerUp(bool dumpMailbox)
 {
-    const UInt32 payload = FW_SIZE_EXPECTED - PAYLOAD_OFF;
+    if (!plat || !fwFile) { LOG("ABORT: powerUp without platform / firmware"); return false; }
+    const UInt32 payload = fwSize - payloadOff;
     bool ok = false;
     // step 1/2: save + disable gating (hda_dsp_ctrl_clock_power_gating(false))
     savedCG = pci->configRead32(PCI_CGCTL); savedPG = pci->configRead32(PCI_PGCTL); savedEM2 = r32(b0, EM2);
@@ -444,10 +546,12 @@ bool DSPDevice::powerUp(bool dumpMailbox)
     W0(EM2, savedEM2 & ~EM2_L1SEN, "EM2: clear L1SEN");
     WC(PCI_PGCTL, savedPG | PGCTL_ADSPPGD, "PGCTL: set ADSPPGD");
 
+    iccmaxPrepare();   // cAVS 2.x only
+
     // step 3-6: prepare code-loader stream SD8 (hda_dsp_stream_hw_params + spib)
     streamTouched = true;
     {
-        const UInt32 s = sdOff, bit = 1u << STREAM_INDEX;
+        const UInt32 s = sdOff, bit = 1u << clIdx;
         U0(ppBase + 4, bit, bit, "PPCTL: decouple SD8");
         U0(s, SD_CTL_RUN | SD_CTL_INTS, 0, "SD8 CTL: clear RUN/int enables");
         U0(s, SD_CTL_SRST, SD_CTL_SRST, "SD8 CTL: enter stream reset");
@@ -456,30 +560,21 @@ bool DSPDevice::powerUp(bool dumpMailbox)
         if (!poll(b0, s, SD_CTL_SRST, 0, 5, "SD8 out of reset")) return false;
         W0(s + SD_BDLPL, 0, "SD8 BDLPL clear"); W0(s + SD_BDLPU, 0, "SD8 BDLPU clear");
         W0_8(s + SD_STS, SD_CTL_INTS, "SD8 STS clear (w1c)");
-        U0(s, 0xF << SD_TAG_SHIFT, (UInt32)STREAM_TAG << SD_TAG_SHIFT, "SD8 CTL: stream tag");
+        U0(s, 0xF << SD_TAG_SHIFT, clTag << SD_TAG_SHIFT, "SD8 CTL: stream tag");
         W0(s + SD_CBL, payload, "SD8 CBL");
         W0_16(s + SD_FMT, HDA_CL_STREAM_FORMAT, "SD8 FORMAT");
         W0_16(s + SD_LVI, (UInt16)(nEnt - 1), "SD8 LVI");
         W0(s + SD_BDLPL, (UInt32)bdlIova, "SD8 BDLPL"); W0(s + SD_BDLPU, (UInt32)(bdlIova >> 32), "SD8 BDLPU");
         U0(spibBase + 4, bit, bit, "SPBFCCTL: enable SPIB for SD8");
-        W0(spibBase + 0x08 + 0x08 * STREAM_INDEX, payload, "SPIB[8] = fw size");
+        W0(spibBase + 0x08 + 0x08 * clIdx, payload, "SPIB[8] = fw size");
     }
 
-    // step 7: power up the host-managed cores, poll CPA. cAVS 2.5
-    // platforms used by SOF's TGL/ADL path expose only core 0 to the host.
+    // step 7: power up the host-managed cores (0-3 on Comet Lake, core 0 only on cAVS 2.5), poll CPA
     dspPowered = true;
-#ifdef OHMYDSP_RPL_LIVE
-    const UInt32 hostCores = CORE0;
-    LOG("RPL host-managed core mask=0x%x (SOF cAVS 2.5 model)", hostCores);
-    U4(ADSPCS, hostCores << 16, hostCores << 16, "RPL ADSPCS: SPA core0");
-    if (!poll(b4, ADSPCS, hostCores << 24, hostCores << 24, 50, "RPL CPA core0")) return false;
-#else
-    const UInt32 hostCores = CORES_ALL;
-    U4(ADSPCS, hostCores << 16, hostCores << 16, "ADSPCS: SPA cores0-3");
-    if (!poll(b4, ADSPCS, hostCores << 24, hostCores << 24, 50, "CPA cores0-3")) return false;
-#endif
+    U4(ADSPCS, cores << 16, cores << 16, "ADSPCS: SPA host cores");
+    if (!poll(b4, ADSPCS, cores << 24, cores << 24, 50, "CPA host cores")) return false;
     // step 8: ROM_CONTROL
-    W4(HIPCIDR, BIT31 | ROM_IPC_CONTROL | ROM_IPC_PURGE_FW | ((UInt32)(STREAM_TAG - 1) << ROM_STREAM_SHIFT), "HIPCIDR: ROM_CONTROL purge+stream");
+    W4(HIPCIDR, BIT31 | ROM_IPC_CONTROL | ROM_IPC_PURGE_FW | ((clTag - 1) << ROM_STREAM_SHIFT), "HIPCIDR: ROM_CONTROL purge+stream");
     // step 9: run core 0 (reset leave, then unstall)
     U4(ADSPCS, CORE0, 0, "ADSPCS: core0 leave reset");
     if (!poll(b4, ADSPCS, CORE0, 0, 50, "CRST0 clear")) return false;
@@ -488,15 +583,12 @@ bool DSPDevice::powerUp(bool dumpMailbox)
     // step 10: wait ROM ack
     if (!poll(b4, HIPCIDA, BIT31, BIT31, 500, "HIPCIDA.DONE")) return false;
     U4(HIPCIDA, BIT31, BIT31, "HIPCIDA: clear DONE");
-    // step 11: power down non-init host-managed cores. The RPL cAVS 2.5
-    // descriptor manages only core 0, so there is no secondary host operation.
-#ifdef OHMYDSP_RPL_LIVE
-    LOG("RPL secondary core power-down skipped: host-managed mask=0x%x init-core mask=0x%x", hostCores, CORE0);
-#else
-    U4(ADSPCS, (CORES_ALL & ~CORE0) << 8 | (CORES_ALL & ~CORE0), (CORES_ALL & ~CORE0) << 8 | (CORES_ALL & ~CORE0), "ADSPCS: cores1-3 stall+reset");
-    U4(ADSPCS, (CORES_ALL & ~CORE0) << 16, 0, "ADSPCS: cores1-3 SPA off");
-    if (!poll(b4, ADSPCS, (CORES_ALL & ~CORE0) << 24, 0, 50, "CPA cores1-3 off")) return false;
-#endif
+    // step 11: power down the other host-managed cores (none on cAVS 2.5)
+    if (const UInt32 rest = cores & ~CORE0) {
+        U4(ADSPCS, rest << 8 | rest, rest << 8 | rest, "ADSPCS: cores1-3 stall+reset");
+        U4(ADSPCS, rest << 16, 0, "ADSPCS: cores1-3 SPA off");
+        if (!poll(b4, ADSPCS, rest << 24, 0, 50, "CPA cores1-3 off")) return false;
+    }
     // step 12: ROM init done
     if (!poll(b4, ROM_STATUS, FSR_MASK, FSR_INIT_DONE, 300, "ROM_STATUS INIT_DONE")) {
         // Seen after system sleep (2026-11-06): the ROM leaves INIT_DONE behind and sits in a CSE state (0x11 = CSE_IMR_GRANTED). Read-only diagnosis:
@@ -511,6 +603,7 @@ bool DSPDevice::powerUp(bool dumpMailbox)
         U0(sdOff, SD_CTL_RUN, 0, "SD8 CTL: clear RUN");
         poll(b0, sdOff, SD_CTL_RUN, 0, 5, "SD8 stopped");
         LOG("ROM_STATUS=0x%08x ROM_ERROR=0x%08x LPIB=0x%08x", dry ? 0 : r32(b4, ROM_STATUS), dry ? 0 : r32(b4, ROM_ERROR), dry ? 0 : r32(b0, sdOff + 4));
+        iccmaxUndo();   // Linux cleans the ICCMAX stream up right after the code loader, before waiting for FW_READY
         if (!entered) return false;
     }
     // step 15: wait FW_READY message (polling, interrupts stay masked)
@@ -1215,7 +1308,7 @@ bool DSPDevice::runIpc4CaptureStream(UInt32 durationMs)
 // Mirrors hda_dsp_stream_trigger minus INTCTL and the SD interrupt enables (polling only).
 bool DSPDevice::startStream(int mode, UInt32 sdi, UInt8 fill)
 {
-    if (dry || !fwReady || stuck || sdIdx >= 0 || mode < 2 || mode > 5 || sdi > 6 || ipcCount < 19) {
+    if (dry || !fwReady || stuck || sdIdx >= 0 || mode < 2 || mode > 5 || sdi >= numIn || ipcCount < 19) {
         LOG("P4 start refused (dry %d fw %d stuck %d active %d mode %d sd %u blob msgs %u)", dry, fwReady, stuck, sdIdx >= 0, mode, sdi, ipcCount); return false; }
     sd = SD_BASE + SD_STRIDE * sdi; sdBit = 1u << sdi; sdTag = sdi + 1; sdIdx = (int)sdi; streamMode = mode;
     streamFailed = false; paramsSent = false; dmaOn = false; triggered = false; streamTouchedHw = false;
@@ -1332,21 +1425,22 @@ void DSPDevice::teardown(bool keepDspPowered)
 {
     if (keepDspPowered) { LOG("ohmydsp_p2_keep set: leaving the DSP running"); dspPowered = false; }
     if (streamTouched) {
-        const UInt32 s = sdOff, bit = 1u << STREAM_INDEX;
+        const UInt32 s = sdOff, bit = 1u << clIdx;
         U0(s, SD_CTL_RUN, 0, "teardown: SD8 clear RUN");
         U0(s, SD_CTL_SRST, SD_CTL_SRST, "teardown: SD8 reset"); poll(b0, s, SD_CTL_SRST, SD_CTL_SRST, 5, "SD8 in reset");
         U0(s, SD_CTL_SRST, 0, "teardown: SD8 leave reset"); poll(b0, s, SD_CTL_SRST, 0, 5, "SD8 out of reset");
         W0(s + SD_BDLPL, 0, "teardown: BDLPL"); W0(s + SD_BDLPU, 0, "teardown: BDLPU"); W0(s + SD_CBL, 0, "teardown: CBL");
-        W0(spibBase + 0x08 + 0x08 * STREAM_INDEX, 0, "teardown: SPIB[8]=0");
+        W0(spibBase + 0x08 + 0x08 * clIdx, 0, "teardown: SPIB[8]=0");
         U0(spibBase + 4, bit, 0, "teardown: SPBFCCTL disable SD8");
         U0(ppBase + 4, bit, 0, "teardown: PPCTL couple SD8");
         streamTouched = false;
     }
+    iccmaxUndo();   // only when a failure left it prepared
     if (dspPowered) {
-        U4(ADSPCS, CORES_ALL << 8 | CORES_ALL, CORES_ALL << 8 | CORES_ALL, "power down: stall+reset all cores");
-        U4(ADSPCS, CORES_ALL << 16, 0, "power down: SPA off");
-        poll(b4, ADSPCS, CORES_ALL << 24, 0, 50, "CPA all off");
-        if (!dry) LOG("final ADSPCS=0x%08x (idle baseline was 0x00000f0f)", r32(b4, ADSPCS));
+        U4(ADSPCS, cores << 8 | cores, cores << 8 | cores, "power down: stall+reset host cores");
+        U4(ADSPCS, cores << 16, 0, "power down: SPA off");
+        poll(b4, ADSPCS, cores << 24, 0, 50, "CPA host cores off");
+        if (!dry) LOG("final ADSPCS=0x%08x", r32(b4, ADSPCS));
         dspPowered = false; fwReady = false;
     }
     if (gatingChanged) {

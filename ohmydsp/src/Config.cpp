@@ -23,6 +23,8 @@ void ohmydspLoadConfig()
     OhMyDSPConfig &c = gCfg;
     c.off = has("-ohmydspoff");
     c.debug = has("-ohmydspdbg");
+    c.exp = has("-ohmydspexp");
+    c.iccmax = arg("ohmydsp_iccmax", 1, 0, 1);
     c.audio = arg("ohmydsp_audio", has("ohmydsp_p2") ? 0 : 2, 0, 2);
     c.delay = arg("ohmydsp_delay", 30, 1, 600);
     c.ringKiB = arg("ohmydsp_ring", 128, 16, 1024) & ~7;
@@ -31,6 +33,6 @@ void ohmydspLoadConfig()
     c.tsMode = arg("ohmydsp_ts", 0, 0, 1);
     c.raw = arg("ohmydsp_raw", 0, 0, 1) != 0;
     c.gainDb = arg("ohmydsp_gain", 9, -28, 21);
-    IOLog("OhMyDSP: config: audio=%d delay=%d s ring=%d KiB sd=%d tick=%d ms ts=%d raw=%d gain=%d dB debug=%d off=%d\n",
-          c.audio, c.delay, c.ringKiB, c.sd, c.tickMs, c.tsMode, (int)c.raw, c.gainDb, (int)c.debug, (int)c.off);
+    IOLog("OhMyDSP: config: audio=%d delay=%d s ring=%d KiB sd=%d tick=%d ms ts=%d raw=%d gain=%d dB debug=%d off=%d exp=%d iccmax=%d\n",
+          c.audio, c.delay, c.ringKiB, c.sd, c.tickMs, c.tsMode, (int)c.raw, c.gainDb, (int)c.debug, (int)c.off, (int)c.exp, c.iccmax);
 }

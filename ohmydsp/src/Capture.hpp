@@ -29,7 +29,7 @@ private:
     static void tickAction(OSObject *owner, IOTimerEventSource *sender);
     IOReturn doStart(); IOReturn doStop(); void tick();
     void tickLive(); void tickSilent();
-    bool bringUp(bool restart); bool bringDown(); void recover(const char *why);
+    bool bringUp(bool restart); bool bringDown(); void recover(const char *why); void enterSilent();
     void publish(uint32_t state, uint32_t lpib, bool newEpoch = false); // status page: state + position
     void publishLap(uint64_t laps, uint64_t hostTime);      // status page: seqlock-protected lap counter + time
     DSPDevice *dsp = nullptr;
@@ -43,5 +43,6 @@ private:
     int failStarts = 0;
     UInt32 lastLpib = 0, stallTicks = 0, faultCount = 0, tickMs = 5;
     uint64_t t0 = 0, lastFault = 0, laps = 0;       // t0: host time of frame 0 of the current run (silent mode clock)
+    uint64_t retryAt = 0; UInt32 retryMs = 0;       // silent mode: next attempt to bring the stream back, and the current back-off
     UInt64 faults = 0, recoveries = 0, ticks = 0, lastStat = 0;
 };

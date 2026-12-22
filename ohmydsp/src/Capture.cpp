@@ -1,5 +1,6 @@
 // Phase 6.1: see Capture.hpp. Logic carried over unchanged from OhMyDSPAudioEngine (MicAudio.cpp): same log texts ("OhMyDSP audio: ..."),
-// same latency line, same recovery policy (stall 200 ms or SD error -> restart, 3 per minute, then silence on a software clock).
+// same latency line, same recovery policy (stall 200 ms or SD error -> restart, 3 per minute, then silence on a software clock, retried with a
+// back-off of 5 s doubling to 60 s).
 #include "Capture.hpp"
 #include "DSPDevice.hpp"
 #include "Config.hpp"
@@ -76,7 +77,7 @@ IOReturn OhMyDSPCapture::doStart()
 {
     if (running) return kIOReturnSuccess;
     OLOG("engine start (live)");
-    silent = false; stallTicks = 0; lastLpib = 0; laps = 0;
+    silent = false; stallTicks = 0; lastLpib = 0; laps = 0; retryMs = 0;
 #ifdef OHMYDSP_RPL_IPC4_SESSION
     if (owner) owner->captureLog("starting", true);
 #endif
@@ -199,14 +200,23 @@ void OhMyDSPCapture::recover(const char *why)
         if (bringUp(true)) { recoveries++; if (st) st->recoveries = recoveries; OLOG("recovered after %s (%llu recoveries in total)", why, (unsigned long long)recoveries); return; }
         OLOG("restart attempt %u failed", (unsigned)faultCount);
     }
+    enterSilent();
+#endif
+}
+
+// Publish silence on a software clock (new epoch). The stream is retried with a back-off (5 s, doubling up to 60 s), so a long call heals by
+// itself instead of staying mute until the client restarts the input.
+void OhMyDSPCapture::enterSilent()
+{
     memset(dsp->captureBase(), 0, ringBytes);       // DMA is down: nothing writes the ring any more
     failStarts = 0;                                 // fault injection must not leak refusals into the next start
     silent = true; laps = 0;
     clock_get_uptime(&t0);
     publishLap(0, t0);
     publish(OHMYDSP_STATE_SILENT, 0, true);
-    OLOG("FAULT: giving up, the session publishes silence until the client restarts the input");
-#endif
+    if (retryMs == 0) retryMs = 5000; else if ((retryMs *= 2) > 60000) retryMs = 60000;
+    retryAt = t0 + nsToAbs((uint64_t)retryMs * 1000000ULL);
+    OLOG("FAULT: giving up for now, the session publishes silence; next restart attempt in %u s", (unsigned)(retryMs / 1000));
 }
 
 void OhMyDSPCapture::tickAction(OSObject *owner, IOTimerEventSource *)
@@ -262,6 +272,13 @@ void OhMyDSPCapture::tickLive()
 void OhMyDSPCapture::tickSilent()
 {
     uint64_t now; clock_get_uptime(&now);
+    if (now >= retryAt) {
+        OLOG("silent: trying to bring the stream back");
+        silent = false; faultCount = 0;
+        if (bringUp(true)) { recoveries++; if (st) st->recoveries = recoveries; OLOG("stream back after silence (%llu recoveries in total)", (unsigned long long)recoveries); return; }
+        enterSilent();
+        return;
+    }
     uint64_t total = absToNs(now - t0) * RATE / 1000000000ULL;
     uint64_t l = total / ringFrames;
     if (l != laps) { laps = l; publishLap(laps, t0 + nsToAbs(l * ringFrames * 1000000000ULL / RATE)); }

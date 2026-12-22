@@ -3,7 +3,7 @@ import IOKit
 
 /// The machine's Intel PCH audio controller and what OhMyDSP can do with it. Read-only (IORegistry + sysctl), needs no privileges.
 struct DMICPlatform {
-    enum Verdict { case supported, notYet, noSOF, dspOff, unknown }
+    enum Verdict { case supported, experimental, notYet, noSOF, dspOff, unknown }
     struct Profile {
         let controller: String
         let codec: String
@@ -20,7 +20,7 @@ struct DMICPlatform {
     static func setupActions(platform: DMICPlatform?, session: Bool, rplFiles: Bool,
                              installed: Bool, busy: Bool) -> (install: Bool, uninstall: Bool) {
         let available = !busy && platform?.device != 0x51ca && !session && !rplFiles
-        return (available && platform?.verdict == .supported, available && installed)
+        return (available && (platform?.verdict == .supported || platform?.experimental == true), available && installed)
     }
 
     var pciID: String { String(format: "8086:%04x", device) }
@@ -36,7 +36,7 @@ struct DMICPlatform {
     /// Why OhMyDSP cannot be installed here, nil when it can.
     var problem: String? {
         switch verdict {
-        case .supported: return nil
+        case .supported, .experimental: return nil
         case .notYet:
             if device == 0x51ca {
                 return "\(name) (\(pciID)) uses Intel cAVS/IPC4. The preference pane can monitor the experimental IPC4 session; installation is managed by the RPL tools."
@@ -48,11 +48,15 @@ struct DMICPlatform {
         }
     }
 
-    // PCH audio device IDs (vendor 8086). Only 06c8 is verified on real hardware; the others come from public PCI ID lists and only
+    /// Experimental platforms: the kernel extension only writes to the hardware with the boot-arg -ohmydspexp.
+    var experimental: Bool { verdict == .experimental }
+
+    // PCH audio device IDs (vendor 8086). 06c8 and 7a50 are verified on real hardware; the others come from public PCI ID lists and only
     // decide which message the pane shows. A platform becomes .supported only after someone has tested it.
     private static let known: [UInt16: (String, Verdict)] = [
         0x06c8: ("Comet Lake-H", .supported),
         0x51ca: ("Raptor Lake-P/U/H", .notYet),
+        0x7a50: ("Raptor Lake-S", .supported),
         0x02c8: ("Comet Lake-LP", .notYet), 0x9dc8: ("Cannon Point-LP", .notYet), 0xa348: ("Cannon Point-H", .notYet),
         0x34c8: ("Ice Lake-LP", .notYet), 0xa0c8: ("Tiger Lake-LP", .notYet), 0x43c8: ("Tiger Lake-H", .notYet),
         0x4dc8: ("Jasper Lake", .notYet), 0x5a98: ("Apollo Lake", .notYet), 0x3198: ("Gemini Lake", .notYet),
